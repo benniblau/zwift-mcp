@@ -25,6 +25,17 @@ Two-component system:
 `ZwiftClient` is imported by `mcp_server.py` so the write tools reach Zwift
 without duplicating authentication logic.
 
+`GET /api/v1/activities/{id}/file` (`fetch_activity_file()`) serves the
+original FIT, which MCP cannot — its tools answer with text. It reads the
+downloader's `fits/` cache first and only falls back to the S3 bucket/key
+stored on the row, so the usual case touches no network; `X-Zwift-Fit-Source`
+reports which happened. Those objects are plain S3 and take no Authorization
+header, so a cache miss still needs no session.
+
+**There is no upload endpoint and cannot be one** — Zwift has no
+activity-import API. Files move out of Zwift, never in. This is the same fact
+that makes a deleted activity unrecoverable (see the safety invariants).
+
 ## Running locally
 
 ```bash

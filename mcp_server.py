@@ -117,6 +117,84 @@ def get_client():
     return _client
 
 
+# ── Original activity files ──────────────────────────────────────────────────
+
+# A FIT file carries its signature at bytes 8..12. The cache is on disk and the
+# S3 object is fetched without authentication, so this is what says a file is
+# a recording rather than a truncated download or an error page.
+FIT_SIGNATURE = b".FIT"
+
+
+class ExportError(RuntimeError):
+    """An activity's FIT file could not be produced. `status` is for REST."""
+
+    def __init__(self, message: str, status: int = 502):
+        super().__init__(message)
+        self.status = status
+
+
+def fetch_activity_file(activity_id: str, refresh: bool = False):
+    """
+    One activity's original FIT file. Returns (bytes, sha256, source).
+
+    The downloader already caches every FIT it parses under `fits/`, so this
+    normally serves from disk and never touches the network — `source` says
+    which happened. Falling back to S3 matters for an activity that was listed
+    but whose detail pass has not run yet: the bucket and key come from the
+    Zwift API and are stored on the row, so the file is reachable before it is
+    cached.
+
+    Zwift's FIT objects are plain S3, fetched without an Authorization header,
+    which is why this needs no session when the cache misses either.
+    """
+    import hashlib
+
+    from zwift_downloader import FIT_CACHE
+
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT fit_bucket, fit_key, fit_path FROM activities "
+            "WHERE activity_id = ?", (activity_id,)).fetchone()
+    if row is None:
+        raise ExportError(f"Activity {activity_id} is not in the local "
+                          "database", status=404)
+
+    source = "cache"
+    data = None
+
+    cached = FIT_CACHE / f"{activity_id}.fit"
+    if not refresh and cached.exists():
+        data = cached.read_bytes()
+    elif not refresh and row["fit_path"] and Path(row["fit_path"]).exists():
+        data = Path(row["fit_path"]).read_bytes()
+
+    if data is None:
+        if not (row["fit_bucket"] and row["fit_key"]):
+            raise ExportError(
+                f"Activity {activity_id} has no cached FIT and no bucket/key "
+                "to fetch one — run the downloader's detail pass for it",
+                status=404)
+        source = "zwift"
+        try:
+            data = get_client().download_fit(row["fit_bucket"], row["fit_key"])
+        except Exception as e:                                    # noqa: BLE001
+            raise ExportError(f"Zwift would not serve the FIT for "
+                              f"{activity_id}: {e}") from e
+        # Cache it the way the downloader would, so the next call is local.
+        try:
+            FIT_CACHE.mkdir(parents=True, exist_ok=True)
+            cached.write_bytes(data)
+        except OSError as e:
+            logger.warning(f"Could not cache {activity_id}.fit: {e}")
+
+    if len(data) < 14 or data[8:12] != FIT_SIGNATURE:
+        raise ExportError(
+            f"The file for {activity_id} is not a FIT file "
+            f"({len(data)} bytes, starts {data[:16]!r})")
+
+    return data, hashlib.sha256(data).hexdigest(), source
+
+
 def _build_activity_filters(
     sport: Optional[str] = None,
     world_id: Optional[int] = None,
@@ -924,7 +1002,7 @@ def get_activity_fit_file(activity_id: str) -> str:
 
 def build_rest_routes():
     """Conventional REST endpoints backed by the same database and client."""
-    from starlette.responses import JSONResponse
+    from starlette.responses import JSONResponse, Response
     from starlette.routing import Route
 
     def ok(payload, status: int = 200):
@@ -1003,6 +1081,34 @@ def build_rest_routes():
         include = request.query_params.get("include_samples", "").lower() in ("1", "true")
         result = _activity_detail(activity_id, include)
         return ok(result, 404 if "error" in result else 200)
+
+    @guard
+    async def get_activity_file(request):
+        """
+        Stream an activity's original FIT file.
+
+        Served from the downloader's `fits/` cache when it is there, fetched
+        from Zwift's S3 bucket and cached when it is not. `refresh=1` forces
+        the fetch. `X-Zwift-Fit-Source` says which of the two happened.
+        """
+        activity_id = request.path_params["activity_id"]
+        refresh = request.query_params.get("refresh", "").lower() in ("1", "true", "yes")
+
+        try:
+            data, digest, source = fetch_activity_file(activity_id, refresh)
+        except ExportError as e:
+            return err(str(e), e.status)
+
+        return Response(
+            data,
+            media_type="application/vnd.ant.fit",
+            headers={
+                "Content-Disposition": f'attachment; filename="{activity_id}.fit"',
+                "X-Zwift-Sha256": digest,
+                "X-Zwift-Activity-Id": str(activity_id),
+                "X-Zwift-Fit-Source": source,
+            },
+        )
 
     @guard
     async def update_activity(request):
@@ -1158,6 +1264,7 @@ def build_rest_routes():
         Route(f"{p}/activities", list_activities, methods=["GET"]),
         Route(f"{p}/activities/{{activity_id}}", get_activity, methods=["GET"]),
         Route(f"{p}/activities/{{activity_id}}", update_activity, methods=["PATCH"]),
+        Route(f"{p}/activities/{{activity_id}}/file", get_activity_file, methods=["GET"]),
         Route(f"{p}/activities/{{activity_id}}/laps", activity_laps, methods=["GET"]),
         Route(f"{p}/activities/{{activity_id}}/samples", activity_samples, methods=["GET"]),
         Route(f"{p}/stats/summary", stats_summary, methods=["GET"]),

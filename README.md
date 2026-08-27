@@ -173,6 +173,7 @@ GET    /api/v1/athlete
 GET    /api/v1/activities?sport=&world_id=&start_date=&races_only=&limit=
 GET    /api/v1/activities/{id}?include_samples=
 PATCH  /api/v1/activities/{id}                 {"name": …, "local_notes": …}
+GET    /api/v1/activities/{id}/file?refresh=
 GET    /api/v1/activities/{id}/laps
 GET    /api/v1/activities/{id}/samples?limit=&offset=
 GET    /api/v1/stats/summary
@@ -188,7 +189,32 @@ GET    /api/v1/sync-state
 ```bash
 curl -H "Authorization: Bearer $ZWIFT_MCP_AUTH_TOKEN" \
      "http://localhost:8081/api/v1/activities?races_only=true&limit=5"
+
+# The original FIT recording
+curl -H "Authorization: Bearer $ZWIFT_MCP_AUTH_TOKEN" -o ride.fit \
+     "http://localhost:8081/api/v1/activities/ACTIVITY_ID/file"
 ```
+
+### Downloading original files
+
+`GET /api/v1/activities/{id}/file` answers with the FIT itself, which MCP
+cannot: its tools answer with text, and that is the wrong shape for a binary
+file.
+
+The downloader already caches every FIT it parses under `fits/`, so this
+normally serves from disk and never touches the network. When the cache misses
+it fetches from Zwift's S3 bucket using the bucket and key stored on the row,
+and caches the result — which matters for an activity that was listed but whose
+detail pass has not run yet. `X-Zwift-Fit-Source` says which happened, `cache`
+or `zwift`; `refresh=1` forces the fetch. The response also carries
+`X-Zwift-Sha256`.
+
+A 404 means the activity is not in the local database, or it is but has no
+cached file and no bucket/key to fetch one — run the downloader's detail pass
+for it.
+
+There is deliberately **no upload endpoint**: Zwift has no activity-import API.
+Files move out of Zwift, never in.
 
 ## Database
 
