@@ -27,7 +27,9 @@ without duplicating authentication logic.
 
 `GET /api/v1/activities/live` (`fetch_live_activities()`) is the one read that
 does **not** answer from the local database, for callers that need to see a
-ride from minutes ago. Zwift pages newest-first by offset with **no date
+ride from minutes ago — [`fit-bridge`](https://github.com/benniblau/fit-bridge)
+runs hourly for exactly that, pushing Zwift rides into Garmin as an Edge 1030
+and Zwift runs as a watch. Zwift pages newest-first by offset with **no date
 filter**, so a date range means walking back until a whole page predates the
 window — pages are not strictly ordered, so one old item is not enough to stop.
 Days use the activity's own `utcOffsetMinutes`, as `_activity_row()` does.
