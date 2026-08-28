@@ -117,6 +117,97 @@ def get_client():
     return _client
 
 
+# ── Talking to Zwift itself ──────────────────────────────────────────────────
+
+
+class UpstreamError(RuntimeError):
+    """
+    Zwift refused, or a FIT could not be produced. `status` is for REST.
+
+    502 by default: the upstream said no, rather than anything here breaking.
+    """
+
+    def __init__(self, message: str, status: int = 502):
+        super().__init__(message)
+        self.status = status
+
+
+# ── Live Zwift queries ───────────────────────────────────────────────────────
+
+# Zwift's activity list pages by offset, newest first — there is no date
+# filter, so a date range means walking back until the items are old enough.
+LIVE_PAGE_SIZE = 50
+
+# A runaway guard, not a real limit: 40 pages is 2,000 activities.
+LIVE_MAX_PAGES = 40
+
+
+def _live_day(activity: Dict[str, Any]) -> Optional[int]:
+    """
+    The calendar day an activity belongs to, as YYYYMMDD.
+
+    Zwift timestamps are UTC but a ride belongs to the day the rider was
+    living in — a 00:30 CEST ride is "yesterday" in UTC — so the profile's
+    own offset is applied, exactly as the downloader does when it stores
+    `date`. Getting this wrong would put a ride outside a caller's window.
+    """
+    from zwift_downloader import _epoch, _int, _yyyymmdd
+
+    start = _epoch(activity.get("startDate"))
+    if not start:
+        return None
+    offset = _int(activity.get("utcOffsetMinutes"))
+    return _yyyymmdd(start + offset * 60 if offset is not None else start)
+
+
+def fetch_live_activities(start_day: int, end_day: int) -> List[Dict[str, Any]]:
+    """
+    Activities in [start_day, end_day] straight from Zwift, as raw list items.
+
+    Deliberately not the local database. Everything else here reads the mirror,
+    which the downloader refreshes on its own schedule — fine for analysis,
+    useless to a caller that needs to know what was ridden in the last hour.
+
+    The payload is passed through unchanged, Zwift's own field names and all
+    (`id`, `startDate`, `fitFileBucket`…), because a caller reaching for a live
+    listing wants what Zwift said, not this project's reading of it.
+
+    Zwift pages newest-first by offset with no date filter, so this walks back
+    until it sees a page entirely older than `start_day` — pages are not
+    strictly ordered in practice, so a whole page must be old before stopping.
+    """
+    activities: List[Dict[str, Any]] = []
+    start = 0
+
+    for _ in range(LIVE_MAX_PAGES):
+        try:
+            batch = get_client().get_activities(start=start, limit=LIVE_PAGE_SIZE)
+        except Exception as e:                                    # noqa: BLE001
+            raise UpstreamError(f"Zwift would not list activities: {e}") from e
+        if not batch:
+            break
+
+        days = []
+        for a in batch:
+            day = _live_day(a)
+            if day is None:
+                continue
+            days.append(day)
+            if start_day <= day <= end_day:
+                activities.append(a)
+
+        # Stop only when every item on this page predates the window.
+        if days and max(days) < start_day:
+            break
+        start += LIVE_PAGE_SIZE
+    else:
+        logger.warning(
+            f"Live listing {start_day}..{end_day} hit the {LIVE_MAX_PAGES}-page "
+            f"guard at {len(activities)} activities; narrow the range")
+
+    return activities
+
+
 # ── Original activity files ──────────────────────────────────────────────────
 
 # A FIT file carries its signature at bytes 8..12. The cache is on disk and the
@@ -125,15 +216,8 @@ def get_client():
 FIT_SIGNATURE = b".FIT"
 
 
-class ExportError(RuntimeError):
-    """An activity's FIT file could not be produced. `status` is for REST."""
-
-    def __init__(self, message: str, status: int = 502):
-        super().__init__(message)
-        self.status = status
-
-
-def fetch_activity_file(activity_id: str, refresh: bool = False):
+def fetch_activity_file(activity_id: str, refresh: bool = False,
+                        bucket: Optional[str] = None, key: Optional[str] = None):
     """
     One activity's original FIT file. Returns (bytes, sha256, source).
 
@@ -155,9 +239,17 @@ def fetch_activity_file(activity_id: str, refresh: bool = False):
         row = conn.execute(
             "SELECT fit_bucket, fit_key, fit_path FROM activities "
             "WHERE activity_id = ?", (activity_id,)).fetchone()
-    if row is None:
-        raise ExportError(f"Activity {activity_id} is not in the local "
-                          "database", status=404)
+
+    # An explicit bucket/key wins, and is how a caller working from a live
+    # listing reaches an activity the downloader has never seen: the pair
+    # comes straight from Zwift's list payload, so the file is fetchable
+    # before there is any row here to look it up in.
+    if bucket and key:
+        row = {"fit_bucket": bucket, "fit_key": key, "fit_path": None}
+    elif row is None:
+        raise UpstreamError(
+            f"Activity {activity_id} is not in the local database. Pass "
+            "bucket and key to fetch it anyway.", status=404)
 
     source = "cache"
     data = None
@@ -170,7 +262,7 @@ def fetch_activity_file(activity_id: str, refresh: bool = False):
 
     if data is None:
         if not (row["fit_bucket"] and row["fit_key"]):
-            raise ExportError(
+            raise UpstreamError(
                 f"Activity {activity_id} has no cached FIT and no bucket/key "
                 "to fetch one — run the downloader's detail pass for it",
                 status=404)
@@ -178,7 +270,7 @@ def fetch_activity_file(activity_id: str, refresh: bool = False):
         try:
             data = get_client().download_fit(row["fit_bucket"], row["fit_key"])
         except Exception as e:                                    # noqa: BLE001
-            raise ExportError(f"Zwift would not serve the FIT for "
+            raise UpstreamError(f"Zwift would not serve the FIT for "
                               f"{activity_id}: {e}") from e
         # Cache it the way the downloader would, so the next call is local.
         try:
@@ -188,7 +280,7 @@ def fetch_activity_file(activity_id: str, refresh: bool = False):
             logger.warning(f"Could not cache {activity_id}.fit: {e}")
 
     if len(data) < 14 or data[8:12] != FIT_SIGNATURE:
-        raise ExportError(
+        raise UpstreamError(
             f"The file for {activity_id} is not a FIT file "
             f"({len(data)} bytes, starts {data[:16]!r})")
 
@@ -1083,6 +1175,44 @@ def build_rest_routes():
         return ok(result, 404 if "error" in result else 200)
 
     @guard
+    async def live_activities(request):
+        """
+        List activities straight from Zwift, bypassing the local mirror.
+
+        For a caller that needs to know what was ridden in the last hour — the
+        mirror only knows what the downloader last synced. Dates are integer
+        YYYYMMDD; `start_date`/`end_date` accept ISO instead.
+        """
+        q = request.query_params
+
+        def day(short: str, iso: str) -> int:
+            raw = q.get(short)
+            if raw:
+                try:
+                    return int(raw)
+                except ValueError:
+                    raise ValueError(f"{short} must be YYYYMMDD, got {raw!r}")
+            raw = q.get(iso)
+            if raw:
+                try:
+                    return int(datetime.strptime(raw, "%Y-%m-%d").strftime("%Y%m%d"))
+                except ValueError:
+                    raise ValueError(f"{iso} must be YYYY-MM-DD, got {raw!r}")
+            raise ValueError(f"{short} (YYYYMMDD) or {iso} (YYYY-MM-DD) is required")
+
+        start_day, end_day = day("start_day", "start_date"), day("end_day", "end_date")
+        if start_day > end_day:
+            raise ValueError(f"start_day {start_day} is after end_day {end_day}")
+
+        try:
+            activities = fetch_live_activities(start_day, end_day)
+        except UpstreamError as e:
+            return err(str(e), e.status)
+
+        return ok({"source": "zwift", "start_day": start_day, "end_day": end_day,
+                   "count": len(activities), "activities": activities})
+
+    @guard
     async def get_activity_file(request):
         """
         Stream an activity's original FIT file.
@@ -1092,11 +1222,13 @@ def build_rest_routes():
         the fetch. `X-Zwift-Fit-Source` says which of the two happened.
         """
         activity_id = request.path_params["activity_id"]
-        refresh = request.query_params.get("refresh", "").lower() in ("1", "true", "yes")
+        q = request.query_params
+        refresh = q.get("refresh", "").lower() in ("1", "true", "yes")
 
         try:
-            data, digest, source = fetch_activity_file(activity_id, refresh)
-        except ExportError as e:
+            data, digest, source = fetch_activity_file(
+                activity_id, refresh, bucket=q.get("bucket"), key=q.get("key"))
+        except UpstreamError as e:
             return err(str(e), e.status)
 
         return Response(
@@ -1262,6 +1394,9 @@ def build_rest_routes():
         Route(f"{p}/health", health, methods=["GET"]),
         Route(f"{p}/athlete", athlete, methods=["GET"]),
         Route(f"{p}/activities", list_activities, methods=["GET"]),
+        # Before the {activity_id} route on purpose: Starlette matches in
+        # order, so registering this second would make "live" an activity id.
+        Route(f"{p}/activities/live", live_activities, methods=["GET"]),
         Route(f"{p}/activities/{{activity_id}}", get_activity, methods=["GET"]),
         Route(f"{p}/activities/{{activity_id}}", update_activity, methods=["PATCH"]),
         Route(f"{p}/activities/{{activity_id}}/file", get_activity_file, methods=["GET"]),

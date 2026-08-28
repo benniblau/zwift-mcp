@@ -173,7 +173,8 @@ GET    /api/v1/athlete
 GET    /api/v1/activities?sport=&world_id=&start_date=&races_only=&limit=
 GET    /api/v1/activities/{id}?include_samples=
 PATCH  /api/v1/activities/{id}                 {"name": …, "local_notes": …}
-GET    /api/v1/activities/{id}/file?refresh=
+GET    /api/v1/activities/live?start_day=&end_day=
+GET    /api/v1/activities/{id}/file?refresh=&bucket=&key=
 GET    /api/v1/activities/{id}/laps
 GET    /api/v1/activities/{id}/samples?limit=&offset=
 GET    /api/v1/stats/summary
@@ -195,6 +196,29 @@ curl -H "Authorization: Bearer $ZWIFT_MCP_AUTH_TOKEN" -o ride.fit \
      "http://localhost:8081/api/v1/activities/ACTIVITY_ID/file"
 ```
 
+### Live listings
+
+Every other read here answers from the local database, which the downloader
+refreshes on its own schedule. That is right for analysis and wrong for a
+caller that needs to know what was ridden in the last hour.
+
+`GET /api/v1/activities/live` asks Zwift instead:
+
+| Parameter | Meaning |
+|---|---|
+| `start_day`, `end_day` | Integer `YYYYMMDD`. Required |
+| `start_date`, `end_date` | `YYYY-MM-DD` aliases for the same thing |
+
+Zwift pages newest-first by offset with no date filter, so this walks back
+until it sees a page entirely older than `start_day`. Days are computed with
+the activity's own `utcOffsetMinutes`, matching how the downloader stores
+`date` — a 00:30 CEST ride belongs to the previous UTC day, and getting that
+wrong would drop it from a caller's window.
+
+The payload is passed through unchanged — Zwift's own `id`, `startDate`,
+`fitFileBucket` — because a caller reaching for a live listing wants what Zwift
+said, not this project's reading of it.
+
 ### Downloading original files
 
 `GET /api/v1/activities/{id}/file` answers with the FIT itself, which MCP
@@ -209,9 +233,11 @@ detail pass has not run yet. `X-Zwift-Fit-Source` says which happened, `cache`
 or `zwift`; `refresh=1` forces the fetch. The response also carries
 `X-Zwift-Sha256`.
 
-A 404 means the activity is not in the local database, or it is but has no
-cached file and no bucket/key to fetch one — run the downloader's detail pass
-for it.
+Pass `bucket` and `key` to reach an activity the downloader has never seen —
+they come straight from the live listing above, so a ride from ten minutes ago
+is fetchable before there is any row here to look it up in. Without them, a
+404 means the activity is not in the local database, or is but has no cached
+file and no bucket/key to fetch one.
 
 There is deliberately **no upload endpoint**: Zwift has no activity-import API.
 Files move out of Zwift, never in.

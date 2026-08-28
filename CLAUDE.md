@@ -25,12 +25,26 @@ Two-component system:
 `ZwiftClient` is imported by `mcp_server.py` so the write tools reach Zwift
 without duplicating authentication logic.
 
+`GET /api/v1/activities/live` (`fetch_live_activities()`) is the one read that
+does **not** answer from the local database, for callers that need to see a
+ride from minutes ago. Zwift pages newest-first by offset with **no date
+filter**, so a date range means walking back until a whole page predates the
+window — pages are not strictly ordered, so one old item is not enough to stop.
+Days use the activity's own `utcOffsetMinutes`, as `_activity_row()` does.
+
+**Its route must be registered before `/activities/{id}`.** Starlette matches
+in order, so the other way round makes `live` an activity id.
+
 `GET /api/v1/activities/{id}/file` (`fetch_activity_file()`) serves the
 original FIT, which MCP cannot — its tools answer with text. It reads the
 downloader's `fits/` cache first and only falls back to the S3 bucket/key
 stored on the row, so the usual case touches no network; `X-Zwift-Fit-Source`
 reports which happened. Those objects are plain S3 and take no Authorization
 header, so a cache miss still needs no session.
+
+It accepts an explicit `bucket`/`key`, which is how a caller working from the
+live listing reaches an activity with no row here yet — the same role
+`sport_type` plays on coros-mcp's file route.
 
 **There is no upload endpoint and cannot be one** — Zwift has no
 activity-import API. Files move out of Zwift, never in. This is the same fact
